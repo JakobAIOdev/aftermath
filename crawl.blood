@@ -85,7 +85,9 @@ priv fn settle(url: str) -> std.url.Url needs { http.Client } fails { Unreachabl
         match result {
             .Err(e) => fail Unreachable { why: e.describe().clone() }
             .Ok(resp) => {
-                if resp.status < 300 || resp.status >= 400 { return here }
+                if resp.status == 200 { return here }
+                // A snapshot of an outage would make the next comparison look fine.
+                if resp.status < 300 || resp.status >= 400 { fail Unreachable { why: "$at answers ${resp.status.to_u64()}, so no snapshot was saved" } }
                 let to = resp.headers.get("location") ?? ""
                 let next = std.url.resolve(at, to) ?? fail Unreachable { why: "bad redirect from $at" }
                 at = next.text.clone()

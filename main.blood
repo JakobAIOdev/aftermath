@@ -109,6 +109,7 @@ fn compare(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Usage, 
     let old = load(files[files.len() - 2])?
     let new = load(files[files.len() - 1])?
     let report = aftermath.compare.run(old, new)
+    if report.compared == 0 { fail Usage { why: "the older snapshot has no working pages, so there is nothing to compare" } }
     std.sys.Stdio.write_out(aftermath.report.terminal(old, new, report))?
     std.sys.write_text(args.out, aftermath.report.html(old, new, report))?
     std.sys.Stdio.write_out("Report: ${args.out}\n")?

@@ -7,3 +7,24 @@ test "only pages on the same host are followed" {
     assert same_site("https://a.at/", "mailto:x@a.at", "a.at") is .None
     assert same_site("https://a.at/", "/Folder.PDF?v=2", "a.at") is .None
 }
+
+test "a site that is down gives no snapshot" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        http.ClientStubCtrl.on_get("/", 502, "bad gateway")
+        let result = try run("https://a.at/", Plan {})
+        assert result.is_err()
+    }
+}
+
+test "a crawl follows links and checks known paths" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        http.ClientStubCtrl.on_get("/", 200, "<a href='/x'>x</a>")
+        http.ClientStubCtrl.on_get("/x", 200, "x")
+        http.ClientStubCtrl.on_get("/old", 404, "gone")
+        http.ClientStubCtrl.on_get("/robots.txt", 200, "User-agent: *\nDisallow: /")
+        let shot = run("https://a.at/", Plan { known: ["/old"] })?
+        assert shot.robots_blocked
+        assert shot.pages.len() >= 2
+        assert shot.pages[1].path == "/old" && shot.pages[1].status == 404 && !shot.pages[1].linked
+    }
+}
