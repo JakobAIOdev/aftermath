@@ -15,6 +15,8 @@ warning  1x title changed
 
 It also writes a single HTML file with before and after values that you can send to someone.
 
+<img src="demo/report.png" alt="HTML report of the demo site: 3 broken, 3 warnings, 1 page unchanged, 2 new pages, with a before and after table for each finding" width="720">
+
 Written in [Blood](https://github.com/anomalyco/blood), which is pre-alpha. Its TLS code is unaudited, so don't send secrets through this tool. The compiler version is pinned to 0.0.23.
 
 ## Use it
