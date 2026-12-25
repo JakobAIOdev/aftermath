@@ -1,0 +1,50 @@
+namespace aftermath.scan
+
+test "reads the facts of a normal page" {
+    let f = page("""
+      <!doctype html><html><head><TITLE>Rooms &amp;
+      Rates</TITLE><meta name="description" content="Stay > here"><link rel=canonical href=/rooms>
+      <script>var a = "<a href='/not-a-link'>"; gtag('config', 'G-ABCDEF1234')</script></head>
+      <body><!-- <a href="/hidden"> --><h1>Our <em>rooms</em></h1><p>Two words</p><a class=x href="/a?b=1&amp;c=2">Go</a></body></html>
+      """)
+    assert f.title == "Rooms & Rates"
+    assert f.description == "Stay > here"
+    assert f.canonical == "/rooms"
+    assert f.h1 == "Our rooms"
+    assert f.links.len() == 1 && f.links[0] == "/a?b=1&c=2"
+    assert f.trackers.len() == 1 && f.trackers[0] == "G-ABCDEF1234"
+    assert f.words == 5
+    assert !f.noindex
+}
+
+test "an svg title is not the page title" {
+    let f = page("<body><svg><title>Icon</title></svg></body>")
+    assert f.title == ""
+}
+
+test "noindex is found in every spelling" {
+    assert page("<META content='NOINDEX, follow' name='ROBOTS'>").noindex
+    assert forbids_index("googlebot: noindex")
+    assert forbids_index("none")
+    assert !forbids_index("index, follow, max-image-preview:large")
+}
+
+test "ids inside other words are not trackers" {
+    assert trackers("class=\"BIG-ABCDEFGH12\" id='GTM-XY'").is_empty()
+    assert trackers("src='https://www.googletagmanager.com/gtm.js?id=GTM-ABC123'").len() == 1
+}
+
+test "robots.txt that blocks everything" {
+    assert robots_blocks_all("User-agent: *\nDisallow: / # staging\n")
+    assert robots_blocks_all("User-agent: *\nUser-agent: Foo\nDisallow: /")
+    assert !robots_blocks_all("User-agent: *\nDisallow: /admin\n")
+    assert !robots_blocks_all("User-agent: BadBot\nDisallow: /\n\nUser-agent: *\nDisallow:\n")
+    assert !robots_blocks_all("")
+}
+
+test "any cut-off page is read without a trap" (seed: u64, mut random: std.Tape) {
+    let whole = "<title>ä</title><a href='/x'>ü</a><!-- c --><meta name=robots content=noindex><h1>é</h1 ><script>1<2</script>"
+    let cut = whole.floor_char_boundary(random.pick(whole.len() + 1))
+    let f = page(whole[0..cut])
+    assert f.links.len() <= 1
+}

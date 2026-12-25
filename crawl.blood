@@ -1,0 +1,163 @@
+namespace aftermath.crawl
+
+const IN_FLIGHT: u64 = 4
+const BATCH: u64 = 16
+const AGENT: str = "aftermath/0.1"
+
+pub struct Unreachable { why: str }
+
+pub struct Plan {
+    /// Stop discovering new pages after this many. Known paths are always fetched.
+    pub limit: u64 = 500
+    /// Paths from an earlier snapshot, checked even if nothing links to them now.
+    pub known: Vec<str> = []
+}
+
+priv struct Fetched { page: aftermath.snapshot.Page, links: Vec<str> }
+
+priv fn request(url: str) -> http.ClientRequest {
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 20_000 })
+    req.with_header("User-Agent", AGENT) ?? http.ClientRequest.get(url)
+}
+
+/// Extensions that are files rather than pages.
+priv fn is_file(path: str) -> bool {
+    let bare = std.text.ascii_lower_str(path.split("?")[0].clone())
+    for ext in [".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".avif", ".ico", ".css", ".js", ".pdf", ".zip", ".mp3", ".mp4", ".webm", ".woff", ".woff2", ".xml", ".json", ".ics", ".docx", ".xlsx"] {
+        if bare.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// The path of `reference` seen from `base`, if it is a page on the same host.
+pub fn same_site(base: str, reference: str, host: str) -> Option<str> {
+    let .Ok(u) = try std.url.resolve(base, reference) else { return .None }
+    if u.scheme != "http" && u.scheme != "https" { return .None }
+    if u.host != host { return .None }
+    let path = aftermath.snapshot.path_of(u)
+    if is_file(path) { return .None }
+    .Some(path)
+}
+
+priv fn read(origin: str, path: str, linked: bool, result: Result<http.ClientResponse, http.ClientError>) -> Fetched {
+    let page = aftermath.snapshot.Page { path: path.clone(), linked }
+    match result {
+        .Err(e) => {
+            page.error = e.describe().clone()
+            Fetched { page, links: [] }
+        }
+        .Ok(resp) => {
+            page.status = resp.status.to_u64()
+            let url = "$origin$path"
+            if page.status >= 300 && page.status < 400 {
+                if resp.headers.get("location") is .Some(to) {
+                    if (try std.url.resolve(url, to)) is .Ok(u) { page.location = u.text.clone() }
+                }
+                return Fetched { page, links: [] }
+            }
+            let kind = std.text.ascii_lower_str(resp.headers.get("content-type") ?? "").clone()
+            if page.status != 200 || !kind.contains("html") { return Fetched { page, links: [] } }
+            let facts = aftermath.scan.page(std.sys.decode_utf8_lossy(resp.body))
+            page.title = facts.title.clone()
+            page.description = facts.description.clone()
+            page.canonical = facts.canonical.clone()
+            if !page.canonical.is_empty() {
+                if (try std.url.resolve(url, page.canonical)) is .Ok(u) { page.canonical = u.text.clone() }
+            }
+            page.h1 = facts.h1.clone()
+            page.trackers = facts.trackers.clone()
+            page.words = facts.words
+            page.noindex = facts.noindex
+            for value in resp.headers.get_all("x-robots-tag") {
+                if aftermath.scan.forbids_index(value) { page.noindex = true }
+            }
+            Fetched { page, links: facts.links.clone() }
+        }
+    }
+}
+
+/// Follows redirects from `url` to find the origin the site really lives on.
+priv fn settle(url: str) -> std.url.Url needs { http.Client } fails { Unreachable } {
+    let at = url.clone()
+    for _ in 0..6 {
+        let here = std.url.parse(at) ?? fail Unreachable { why: "not a valid URL: $at" }
+        let result = try http.Client.execute(request(at))
+        match result {
+            .Err(e) => fail Unreachable { why: e.describe().clone() }
+            .Ok(resp) => {
+                if resp.status < 300 || resp.status >= 400 { return here }
+                let to = resp.headers.get("location") ?? ""
+                let next = std.url.resolve(at, to) ?? fail Unreachable { why: "bad redirect from $at" }
+                at = next.text.clone()
+            }
+        }
+    }
+    fail Unreachable { why: "too many redirects from $url" }
+}
+
+priv fn worth_retry(p: aftermath.snapshot.Page) -> bool { p.status == 0 || p.status == 429 || p.status == 503 }
+
+/// Crawls the site at `url`, a few requests at a time.
+pub fn run(url: str, plan: Plan) -> aftermath.snapshot.Snapshot needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Unreachable } {
+    let start = settle(url)?
+    let origin = aftermath.snapshot.origin_of(start)
+    let host = start.host.clone()
+    let shot = aftermath.snapshot.Snapshot {
+        origin: origin.clone()
+        taken_at: std.time.format_rfc3339(std.sys.Clock.wall())
+    }
+    if (try http.Client.execute(request("$origin/robots.txt"))) is .Ok(resp) {
+        if resp.status == 200 { shot.robots_blocked = aftermath.scan.robots_blocks_all(std.sys.decode_utf8_lossy(resp.body)) }
+    }
+
+    let queue: Vec<str> = []
+    let place: Map<str, u64> = Map.new()
+    let linked: Vec<bool> = []
+    let first = aftermath.snapshot.path_of(start)
+    place.insert(first.clone(), 0)
+    queue.push(first)
+    linked.push(true)
+    for path in plan.known {
+        if place.contains(path) { continue }
+        place.insert(path.clone(), queue.len())
+        queue.push(path.clone())
+        linked.push(false)
+    }
+
+    let next: u64 = 0
+    while next < queue.len() {
+        let stop = std.num.min(next + BATCH, queue.len())
+        let reqs: Vec<http.ClientRequest> = []
+        for i in next..stop { reqs.push(request("$origin${queue[i]}")) }
+        let results = http.Client.execute_all(reqs, IN_FLIGHT)
+        for i in next..stop {
+            let got = read(origin, queue[i], false, results[i - next])
+            if worth_retry(got.page) {
+                std.sys.Clock.sleep(std.time.millis(1000))
+                got = read(origin, queue[i], false, try http.Client.execute(reqs[i - next]))
+            }
+            let base = "$origin${queue[i]}"
+            let refs = got.links.clone()
+            if !got.page.location.is_empty() { refs.push(got.page.location.clone()) }
+            for link in refs {
+                let .Some(path) = same_site(base, link, host) else { continue }
+                if place.lookup(path) is .Some(at) {
+                    linked[at] = true
+                    continue
+                }
+                if queue.len() >= plan.limit {
+                    shot.complete = false
+                    continue
+                }
+                place.insert(path.clone(), queue.len())
+                queue.push(path)
+                linked.push(true)
+            }
+            shot.pages.push(got.page.clone())
+        }
+        next = stop
+        std.sys.Stdio.eprintln("  $next of ${queue.len()} pages")
+    }
+    for i in 0..shot.pages.len() { shot.pages[i].linked = linked[i] }
+    shot
+}

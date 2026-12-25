@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/aftermath
+.aftermath/
+aftermath-report.html
+__pycache__/

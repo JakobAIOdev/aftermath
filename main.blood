@@ -1,0 +1,139 @@
+namespace aftermath
+
+const USAGE: str = """
+    aftermath: see what a relaunch or deploy broke
+
+      aftermath snap URL [--limit N] [--from FILE] [--private]
+      aftermath compare [HOST | OLD.json NEW.json] [--out FILE]
+
+    snap     crawls a site and saves what it finds under .aftermath/HOST/
+      --limit N    stop discovering pages after N (default 500)
+      --from FILE  also check every path in this snapshot (default: the site's last one)
+      --private    allow local and private network addresses
+
+    compare  compares two snapshots, by default the last two of a site
+      --out FILE   where the HTML report goes (default aftermath-report.html)
+
+    compare exits with 1 if something is broken.
+
+    """
+
+const STORE: str = ".aftermath"
+
+struct Usage { why: str }
+
+struct Args { words: Vec<str> = [], limit: u64 = 500, from: str = "", private: bool = false, out: str = "aftermath-report.html" }
+
+fn parse_args(raw: Vec<str>) -> Args fails { Usage } {
+    let args = Args {}
+    let i: u64 = 0
+    while i < raw.len() {
+        let word = raw[i].clone()
+        i += 1
+        if word == "--private" {
+            args.private = true
+        } else if word == "--limit" || word == "--from" || word == "--out" {
+            if i >= raw.len() { fail Usage { why: "$word needs a value" } }
+            let value = raw[i].clone()
+            i += 1
+            if word == "--from" { args.from = value.clone() }
+            if word == "--out" { args.out = value.clone() }
+            if word == "--limit" { args.limit = std.num.parse_u64(value) ?? fail Usage { why: "--limit needs a number" } }
+        } else if word.starts_with("--") {
+            fail Usage { why: "unknown option $word" }
+        } else {
+            args.words.push(word)
+        }
+    }
+    args
+}
+
+fn load(file: str) -> aftermath.snapshot.Snapshot needs { std.sys.Fs } fails { Usage } {
+    let text = std.sys.Fs.read_text(file) ?? fail Usage { why: "can't read $file" }
+    let shot = std.json.decode<aftermath.snapshot.Snapshot>(text) ?? fail Usage { why: "$file is not a snapshot" }
+    if shot.format != 1 { fail Usage { why: "$file was written by another version of aftermath" } }
+    shot
+}
+
+/// Snapshot files of a site, oldest first. Their names are timestamps.
+fn saved(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.ends_with(".json") { files.push("$dir/${e.name}") }
+    }
+    files.sort()
+    files
+}
+
+fn folder(origin: str) -> str { "$STORE/${origin.replace("https://", "").replace("http://", "").replace(":", "_")}" }
+
+fn snap(args: Args) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, std.sys.IoError, aftermath.crawl.Unreachable } {
+    let url = if args.words[1].contains("://") { args.words[1].clone() } else { "https://${args.words[1]}" }
+    let known: Vec<str> = []
+    let from = args.from.clone()
+    if from.is_empty() {
+        let host = (std.url.parse(url) ?? fail Usage { why: "not a valid URL: $url" })
+        let files = saved(folder(aftermath.snapshot.origin_of(host)))
+        if !files.is_empty() { from = files[files.len() - 1].clone() }
+    }
+    if !from.is_empty() {
+        for p in load(from)?.pages { known.push(p.path.clone()) }
+        std.sys.Stdio.eprintln("Also checking ${known.len()} paths from $from")
+    }
+    std.sys.Stdio.eprintln("Crawling $url")
+    let shot = aftermath.crawl.run(url, aftermath.crawl.Plan { limit: args.limit, known })?
+    let dir = folder(shot.origin)
+    std.sys.Fs.make_dir_all(dir)?
+    let file = "$dir/${shot.taken_at.replace(":", "-")}.json"
+    std.sys.write_text(file, std.json.encode(shot))?
+    std.sys.Stdio.write_out("Saved ${shot.pages.len()} pages to $file\n")?
+    if !shot.complete { std.sys.Stdio.eprintln("Stopped at the page limit. Raise it with --limit.") }
+}
+
+fn compare(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Usage, std.sys.IoError } {
+    let files: Vec<str> = []
+    if args.words.len() == 3 {
+        files = [args.words[1].clone(), args.words[2].clone()]
+    } else {
+        let dir = ""
+        if args.words.len() == 2 {
+            dir = folder(args.words[1])
+        } else {
+            let sites = std.sys.Fs.list(STORE) ?? []
+            if sites.len() != 1 { fail Usage { why: "found ${sites.len()} sites in $STORE, so name one: aftermath compare HOST" } }
+            dir = "$STORE/${sites[0].name}"
+        }
+        files = saved(dir)
+        if files.len() < 2 { fail Usage { why: "need two snapshots in $dir, found ${files.len()}" } }
+    }
+    let old = load(files[files.len() - 2])?
+    let new = load(files[files.len() - 1])?
+    let report = aftermath.compare.run(old, new)
+    std.sys.Stdio.write_out(aftermath.report.terminal(old, new, report))?
+    std.sys.write_text(args.out, aftermath.report.html(old, new, report))?
+    std.sys.Stdio.write_out("Report: ${args.out}\n")?
+    if report.count(.Broken) > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        try {
+            let args = parse_args(std.os.args())?
+            let verb = if args.words.is_empty() { "" } else { args.words[0].clone() }
+            if verb == "snap" && args.words.len() == 2 {
+                let config = http.ClientReactorConfig { allow_http: true, allow_private_ips: args.private }
+                provide { http.Client.Reactor(config) } { snap(args)? }
+                0
+            } else if verb == "compare" && args.words.len() <= 3 {
+                compare(args)?
+            } else {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            }
+        } catch {
+            Usage { why } => { std.sys.Stdio.eprintln("aftermath: $why"); 2 }
+            aftermath.crawl.Unreachable { why } => { std.sys.Stdio.eprintln("aftermath: $why"); 2 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("aftermath: $path: $kind"); 2 }
+        }
+    }
+}

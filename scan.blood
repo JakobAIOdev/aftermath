@@ -1,0 +1,253 @@
+namespace aftermath.scan
+
+/// What one HTML page says about itself.
+pub struct Facts {
+    pub title: str = ""
+    pub description: str = ""
+    pub canonical: str = ""
+    pub h1: str = ""
+    pub noindex: bool = false
+    pub trackers: Vec<str> = []
+    pub links: Vec<str> = []
+    pub words: u64 = 0
+}
+
+priv struct Attr { name: str, value: str }
+
+priv struct Tag {
+    name: str
+    closing: bool
+    attrs: Vec<Attr>
+    /// Offset just past the closing `>`.
+    end: u64
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 12 }
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_id_char(c: u8) -> bool { (c >= 'A' && c <= 'Z') || is_digit(c) }
+
+/// An owned copy of `s` with ASCII letters lowercased. Byte offsets stay the same.
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s).clone() }
+
+/// First offset of `needle` at or after `from`, or the end of `s`.
+priv fn find_or_end(s: str, needle: str, from: u64) -> u64 {
+    if from >= s.len() { return s.len() }
+    s.find_from(needle, from) ?? s.len()
+}
+
+/// Decodes the entities that matter in titles, descriptions and links.
+pub fn decode(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    s.replace("&nbsp;", " ").replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&#039;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&#38;", "&").replace("&#038;", "&").replace("&amp;", "&")
+}
+
+/// Trims `s` and turns every run of whitespace into one space.
+pub fn squash(s: str) -> str {
+    let kept = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        if i == s.len() || is_space(s.byte(i)) {
+            if i > start {
+                if !kept.is_empty() { kept.push(" ") }
+                kept.push(s[start..i])
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    kept
+}
+
+/// Reads the tag whose `<` is at `at`. `None` when it isn't a tag or never closes.
+priv fn read_tag(s: str, at: u64) -> Option<Tag> {
+    let n = s.len()
+    let i = at + 1
+    let closing = i < n && s.byte(i) == '/'
+    if closing { i += 1 }
+    if i >= n || !is_alpha(s.byte(i)) { return .None }
+    let from = i
+    while i < n && !is_space(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+    let name = lower(s[from..i].clone())
+    let attrs: Vec<Attr> = []
+    while i < n {
+        while i < n && (is_space(s.byte(i)) || s.byte(i) == '/') { i += 1 }
+        if i >= n { return .None }
+        if s.byte(i) == '>' { return .Some(Tag { name, closing, attrs, end: i + 1 }) }
+        let key_from = i
+        // A stray `=` starts a name, so the loop always moves on.
+        i += 1
+        while i < n && !is_space(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+        let key = lower(s[key_from..i].clone())
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        let value = ""
+        if i < n && s.byte(i) == '=' {
+            i += 1
+            while i < n && is_space(s.byte(i)) { i += 1 }
+            if i >= n { return .None }
+            let quote = s.byte(i)
+            if quote == '"' || quote == '\'' {
+                let value_from = i + 1
+                i = value_from
+                while i < n && s.byte(i) != quote { i += 1 }
+                if i >= n { return .None }
+                value = decode(s[value_from..i].clone())
+                i += 1
+            } else {
+                let value_from = i
+                while i < n && !is_space(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                value = decode(s[value_from..i].clone())
+            }
+        }
+        attrs.push(Attr { name: key, value })
+    }
+    .None
+}
+
+priv fn attr(t: Tag, name: str) -> str {
+    for a in t.attrs {
+        if a.name == name { return a.value.clone() }
+    }
+    ""
+}
+
+/// Whether a robots directive list (meta tag or `X-Robots-Tag`) forbids indexing.
+pub fn forbids_index(directives: str) -> bool {
+    let low = lower(directives)
+    for part in low.replace(":", ",").split(",") {
+        let word = part.trim()
+        if word == "noindex" || word == "none" { return true }
+    }
+    false
+}
+
+priv fn add_once(mut xs: Vec<str>, move x: str) {
+    for have in xs {
+        if have == x { return }
+    }
+    xs.push(x)
+}
+
+/// Collects ids such as `GTM-ABC123` that directly follow a quote, `=` or `/`.
+priv fn find_ids(s: str, prefix: str, min: u64, digits_only: bool, mut found: Vec<str>) {
+    let at = find_or_end(s, prefix, 0)
+    while at < s.len() {
+        let from = at + prefix.len()
+        let i = from
+        while i < s.len() && (if digits_only { is_digit(s.byte(i)) } else { is_id_char(s.byte(i)) }) { i += 1 }
+        let before: u8 = if at == 0 { ' ' } else { s.byte(at - 1) }
+        let clean = before == '"' || before == '\'' || before == '=' || before == '/' || before == '`'
+        if clean && i - from >= min { add_once(mut found, s[at..i].clone()) }
+        at = find_or_end(s, prefix, from)
+    }
+}
+
+/// Tracking snippets visible in the page source. Tags that a tag manager loads later aren't here.
+pub fn trackers(html: str) -> Vec<str> {
+    let found: Vec<str> = []
+    find_ids(html, "GTM-", 4, false, mut found)
+    find_ids(html, "G-", 8, false, mut found)
+    find_ids(html, "AW-", 8, true, mut found)
+    if html.contains("fbq('init'") || html.contains("fbq(\"init\"") { found.push("Meta Pixel") }
+    if html.contains("matomo.js") || html.contains("piwik.js") { found.push("Matomo") }
+    if html.contains("plausible.io/js") { found.push("Plausible") }
+    if html.contains("clarity.ms/tag") { found.push("Clarity") }
+    if html.contains("static.hotjar.com") { found.push("Hotjar") }
+    if html.contains("snap.licdn.com") { found.push("LinkedIn Insight") }
+    if html.contains("analytics.tiktok.com") { found.push("TikTok Pixel") }
+    found.sort()
+    found
+}
+
+/// Reads the facts out of a page. Never fails: broken markup just gives fewer facts.
+pub fn page(html: str) -> Facts {
+    let facts = Facts { trackers: trackers(html) }
+    // Lowercasing ASCII keeps every byte offset, so `low` and `html` line up.
+    let low = lower(html)
+    let n = html.len()
+    let i: u64 = 0
+    let in_h1 = false
+    let h1_done = false
+    let h1 = ""
+    let in_svg = false
+    while i < n {
+        let lt = find_or_end(html, "<", i)
+        if lt > i {
+            let text = squash(html[i..lt])
+            if !text.is_empty() {
+                facts.words += text.split(" ").len()
+                if in_h1 { h1.push(" "); h1.push(text) }
+            }
+        }
+        if lt >= n { break }
+        if html[lt..n].starts_with("<!--") {
+            i = find_or_end(html, "-->", lt + 4)
+            i = std.num.min(i + 3, n)
+            continue
+        }
+        if lt + 1 < n && (html.byte(lt + 1) == '!' || html.byte(lt + 1) == '?') {
+            i = std.num.min(find_or_end(html, ">", lt) + 1, n)
+            continue
+        }
+        let .Some(tag) = read_tag(html, lt) else {
+            i = lt + 1
+            continue
+        }
+        i = tag.end
+        if tag.name == "svg" { in_svg = !tag.closing }
+        if tag.name == "h1" {
+            if tag.closing && in_h1 { h1_done = true }
+            in_h1 = !tag.closing && !h1_done
+        }
+        if tag.closing { continue }
+        if tag.name == "script" || tag.name == "style" || tag.name == "title" || tag.name == "textarea" {
+            let stop = find_or_end(low, "</${tag.name}", i)
+            if tag.name == "title" && !in_svg && facts.title.is_empty() { facts.title = squash(decode(html[i..stop].clone())) }
+            i = stop
+            continue
+        }
+        if tag.name == "a" || tag.name == "area" {
+            let href = attr(tag, "href")
+            if !href.is_empty() { facts.links.push(href) }
+        }
+        if tag.name == "link" {
+            let rel = lower(attr(tag, "rel"))
+            if rel == "canonical" && facts.canonical.is_empty() { facts.canonical = attr(tag, "href") }
+        }
+        if tag.name == "meta" {
+            let name = lower(attr(tag, "name"))
+            if name == "description" && facts.description.is_empty() { facts.description = squash(attr(tag, "content")) }
+            if (name == "robots" || name == "googlebot") && forbids_index(attr(tag, "content")) { facts.noindex = true }
+        }
+    }
+    facts.h1 = squash(decode(h1))
+    facts
+}
+
+/// Whether a robots.txt blocks the whole site for every crawler.
+pub fn robots_blocks_all(text: str) -> bool {
+    let applies = false
+    let in_agents = false
+    let blocked = false
+    for raw in text.lines() {
+        let line = raw[0..find_or_end(raw, "#", 0)].trim()
+        let colon = find_or_end(line, ":", 0)
+        if colon >= line.len() { continue }
+        let key = lower(line[0..colon].trim())
+        let value = line[colon + 1..line.len()].trim()
+        if key == "user-agent" {
+            if !in_agents { applies = false }
+            in_agents = true
+            if value == "*" { applies = true }
+        } else {
+            in_agents = false
+            if applies && key == "disallow" && (value == "/" || value == "/*") { blocked = true }
+            if applies && key == "allow" && (value == "/" || value == "/*") { return false }
+        }
+    }
+    blocked
+}

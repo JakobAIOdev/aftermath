@@ -1,0 +1,106 @@
+namespace aftermath.report
+
+pub struct Group { pub level: aftermath.compare.Level, pub what: str, pub items: Vec<aftermath.compare.Finding> }
+
+/// Findings with the same text together, worst first, in the order they were found.
+pub fn groups(r: aftermath.compare.Report) -> Vec<Group> {
+    let sorted: Vec<Group> = []
+    for level in [aftermath.compare.Level.Broken, aftermath.compare.Level.Warning, aftermath.compare.Level.Info] {
+        let place: Map<str, u64> = Map.new()
+        for f in r.findings {
+            if f.level != level { continue }
+            if place.lookup(f.what) is .Some(at) {
+                sorted[at].items.push(f.clone())
+            } else {
+                place.insert(f.what.clone(), sorted.len())
+                sorted.push(Group { level, what: f.what.clone(), items: [f.clone()] })
+            }
+        }
+    }
+    sorted
+}
+
+priv fn mark(level: aftermath.compare.Level) -> str {
+    match level { .Broken => "BROKEN ", .Warning => "warning", .Info => "info   " }
+}
+
+/// Drops control characters, so a page title can't send commands to the terminal.
+priv fn plain(s: str) -> str {
+    let clean: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != 127 { clean.push_byte(c) }
+    }
+    clean.to_str() ?? "?"
+}
+
+pub fn terminal(old: aftermath.snapshot.Snapshot, new: aftermath.snapshot.Snapshot, r: aftermath.compare.Report) -> str {
+    let s = "\n${old.origin} (${old.taken_at})\n  -> ${new.origin} (${new.taken_at})\n\n"
+    for g in groups(r) {
+        s.push("${mark(g.level)}  ${g.items.len()}x ${plain(g.what)}\n")
+        for i in 0..std.num.min(g.items.len(), 5) { s.push("           ${plain(g.items[i].path)}\n") }
+        if g.items.len() > 5 { s.push("           ... and ${g.items.len() - 5} more\n") }
+    }
+    s.push("\n${r.compared} pages compared, ${r.unchanged} unchanged, ${r.added} new\n")
+    if !old.complete || !new.complete { s.push("Note: a crawl stopped at its page limit. Raise it with --limit.\n") }
+    s
+}
+
+pub fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn tile(mut s: str, n: u64, label: str, class: str) {
+    s.push("<div class=\"tile $class\"><b>$n</b><span>$label</span></div>")
+}
+
+priv fn link(origin: str, path: str) -> str {
+    let url = escape("$origin$path")
+    "<a href=\"$url\" target=\"_blank\" rel=\"noopener noreferrer\">${escape(path)}</a>"
+}
+
+/// One self-contained HTML file. Everything that came from the site is escaped.
+pub fn html(old: aftermath.snapshot.Snapshot, new: aftermath.snapshot.Snapshot, r: aftermath.compare.Report) -> str {
+    let s = """
+        <!doctype html>
+        <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+        <title>aftermath report</title>
+        <style>
+        :root{color-scheme:light dark;--bg:#fafaf8;--fg:#1d1d1b;--dim:#6b6b66;--line:#dddcd6;--card:#fff;--broken:#b3261e;--warning:#8a5a00;--info:#3a5f8a}
+        @media(prefers-color-scheme:dark){:root{--bg:#171716;--fg:#ecebe6;--dim:#a09f98;--line:#363532;--card:#201f1e;--broken:#ff8a80;--warning:#f0be62;--info:#9cc3ee}}
+        *{box-sizing:border-box}body{margin:0 auto;padding:40px 24px;max-width:1040px;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
+        h1{margin:0 0 4px;font-size:26px}p{margin:0;color:var(--dim);overflow-wrap:anywhere}
+        .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin:28px 0}
+        .tile{padding:16px;background:var(--card);border:1px solid var(--line);border-radius:8px}.tile b{display:block;font-size:28px;line-height:1.2}.tile span{color:var(--dim)}
+        .broken b,.broken summary b{color:var(--broken)}.warning b,.warning summary b{color:var(--warning)}.info b,.info summary b{color:var(--info)}
+        input{width:100%;padding:10px 12px;margin-bottom:16px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px}
+        details{margin-bottom:8px;background:var(--card);border:1px solid var(--line);border-radius:8px}summary{padding:12px 16px;cursor:pointer}
+        .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}th,td{padding:8px 16px;text-align:left;vertical-align:top;border-top:1px solid var(--line);overflow-wrap:anywhere;min-width:160px}th{color:var(--dim);font-weight:500}a{color:inherit}
+        </style></head><body><h1>What changed</h1>
+        """
+    s.push("<p>${escape(old.origin)}, ${escape(old.taken_at)}</p><p>compared with ${escape(new.origin)}, ${escape(new.taken_at)}</p><div class=\"tiles\">")
+    tile(mut s, r.count(.Broken), "broken", "broken")
+    tile(mut s, r.count(.Warning), "warnings", "warning")
+    tile(mut s, r.unchanged, "pages unchanged", "")
+    tile(mut s, r.added, "new pages", "")
+    s.push("</div>")
+    if !old.complete || !new.complete { s.push("<p>A crawl stopped at its page limit, so this report is incomplete.</p><br>") }
+    s.push("<input type=\"search\" placeholder=\"Filter by path or text\" aria-label=\"Filter by path or text\">")
+    for g in groups(r) {
+        let class = match g.level { .Broken => "broken", .Warning => "warning", .Info => "info" }
+        let open = if g.level == .Broken { " open" } else { "" }
+        s.push("<details class=\"$class\"$open><summary><b>${g.items.len()}</b> ${escape(g.what)}</summary><div class=\"scroll\"><table><tr><th>Page</th><th>Before</th><th>After</th></tr>")
+        for f in g.items {
+            s.push("<tr class=\"row\"><td>${link(new.origin, f.path)}</td><td>${escape(f.before)}</td><td>${escape(f.after)}</td></tr>")
+        }
+        s.push("</table></div></details>")
+    }
+    if r.findings.is_empty() { s.push("<p>Nothing that aftermath checks has changed.</p>") }
+    s.push("""
+        <script>
+        document.querySelector('input').addEventListener('input',function(e){var q=e.target.value.toLowerCase();
+        document.querySelectorAll('details').forEach(function(d){var any=false;d.querySelectorAll('.row').forEach(function(r){var hit=r.textContent.toLowerCase().indexOf(q)>=0;r.hidden=!hit;any=any||hit});d.hidden=!any;if(q&&any)d.open=true})})
+        </script></body></html>
+        """)
+    s
+}

@@ -1,0 +1,73 @@
+namespace aftermath.compare
+
+fn ok(path: str) -> aftermath.snapshot.Page { aftermath.snapshot.Page { path: path.clone(), status: 200, title: "T", linked: true } }
+
+fn shot(origin: str, move pages: Vec<aftermath.snapshot.Page>) -> aftermath.snapshot.Snapshot {
+    aftermath.snapshot.Snapshot { origin: origin.clone(), taken_at: "now", pages }
+}
+
+fn only(r: Report) -> str { if r.findings.len() == 1 { r.findings[0].what.clone() } else { "${r.findings.len()} findings" } }
+
+fn moved(path: str, to: str) -> aftermath.snapshot.Page { aftermath.snapshot.Page { path: path.clone(), status: 301, location: to.clone(), linked: true } }
+
+test "the same site has no findings" {
+    let s = shot("https://a.at", [ok("/"), ok("/x")])
+    let r = run(s, s)
+    assert r.findings.is_empty() && r.unchanged == 2
+}
+
+test "a page that is gone" {
+    let r = run(shot("https://a.at", [ok("/x")]), shot("https://a.at", [aftermath.snapshot.Page { path: "/x", status: 404 }]))
+    assert only(r) == "page gone, no redirect" && r.findings[0].level == .Broken
+}
+
+test "a failed request is not reported as broken" {
+    let r = run(shot("https://a.at", [ok("/x")]), shot("https://a.at", [aftermath.snapshot.Page { path: "/x", error: "timeout" }]))
+    assert only(r) == "could not be checked" && r.count(.Broken) == 0
+}
+
+test "redirects are followed to where they end" {
+    let old = shot("https://a.at", [ok("/x")])
+    assert only(run(old, shot("https://a.at", [moved("/x", "https://a.at/y"), ok("/y")]))) == "redirected"
+    let dead = aftermath.snapshot.Page { path: "/y", status: 404 }
+    let r = run(old, shot("https://a.at", [moved("/x", "https://a.at/y"), dead]))
+    assert r.findings[0].what == "redirect leads nowhere"
+    assert only(run(old, shot("https://a.at", [moved("/x", "https://a.at/"), ok("/")]))) == "redirects to the homepage"
+    assert only(run(old, shot("https://a.at", [moved("/x", "https://b.at/")]))) == "now redirects to another site"
+    assert only(run(old, shot("https://a.at", [moved("/x", "https://a.at/x")]))) == "redirect leads nowhere"
+}
+
+test "noindex, tracking and canonical" {
+    let a = ok("/x")
+    a.trackers = ["GTM-ABC123"]
+    a.canonical = "https://a.at/x"
+    let b = ok("/x")
+    b.noindex = true
+    b.canonical = "https://staging.a.at/x"
+    let r = run(shot("https://a.at", [a]), shot("https://a.at", [b]))
+    assert r.count(.Broken) == 2 && r.count(.Warning) == 1
+}
+
+test "staging and live with their own canonicals are equal" {
+    let a = ok("/x")
+    a.canonical = "https://a.at/x"
+    let b = ok("/x")
+    b.canonical = "https://staging.a.at/x"
+    assert run(shot("https://a.at", [a]), shot("https://staging.a.at", [b])).findings.is_empty()
+}
+
+test "a site that robots.txt now blocks" {
+    let new = shot("https://a.at", [])
+    new.robots_blocked = true
+    assert run(shot("https://a.at", []), new).count(.Broken) == 1
+}
+
+test "site text can't inject markup into the report" {
+    let a = ok("/x")
+    let b = ok("/x")
+    b.title = "<script>alert(1)</script>"
+    let old = shot("https://a.at", [a])
+    let new = shot("https://a.at", [b])
+    let page = aftermath.report.html(old, new, run(old, new))
+    assert !page.contains("<script>alert") && page.contains("&lt;script&gt;alert")
+}

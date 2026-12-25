@@ -1,0 +1,46 @@
+namespace aftermath.snapshot
+
+/// One fetched URL. `status` 0 means that no answer arrived; `error` says why.
+@derive(std.Json)
+pub struct Page {
+    /// Path and query, the key that pages are matched by.
+    pub path: str
+    pub status: u64 = 0
+    pub error: str = ""
+    /// Absolute redirect target, or empty.
+    pub location: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub canonical: str = ""
+    pub h1: str = ""
+    pub noindex: bool = false
+    pub trackers: Vec<str> = []
+    pub words: u64 = 0
+    /// Whether the crawl found a link to it. False when only an older snapshot knew it.
+    pub linked: bool = false
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub format: u64 = 1
+    pub origin: str
+    pub taken_at: str
+    /// False when the page limit stopped the crawl early.
+    pub complete: bool = true
+    pub robots_blocked: bool = false
+    pub pages: Vec<Page> = []
+}
+
+/// Path and query of `u`, without the fragment.
+pub fn path_of(u: std.url.Url) -> str {
+    let path = u.path.clone()
+    if u.query is .Some(q) { path.push("?"); path.push(q) }
+    path
+}
+
+/// `scheme://host[:port]` of `u`.
+pub fn origin_of(u: std.url.Url) -> str {
+    let origin = "${u.scheme}://${u.host}"
+    if u.port is .Some(p) { origin.push(":${p.to_u64()}") }
+    origin
+}

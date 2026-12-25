@@ -1,0 +1,156 @@
+namespace aftermath.compare
+
+@derive(Copy, Eq)
+pub enum Level { Broken, Warning, Info }
+
+pub struct Finding {
+    pub level: Level
+    /// Findings with the same text are shown as one group.
+    pub what: str
+    pub path: str
+    pub before: str = ""
+    pub after: str = ""
+}
+
+pub struct Report {
+    pub findings: Vec<Finding> = []
+    pub compared: u64 = 0
+    pub unchanged: u64 = 0
+    pub added: u64 = 0
+}
+
+priv enum Landing { Page(str), Elsewhere, Dead(str), Unknown }
+
+priv fn describe(p: aftermath.snapshot.Page) -> str {
+    if p.status == 0 { return "no answer: ${p.error}" }
+    if !p.location.is_empty() { return "${p.status} to ${p.location}" }
+    "${p.status}"
+}
+
+/// Follows redirects inside the snapshot, starting at `from`.
+priv fn land(shot: aftermath.snapshot.Snapshot, index: Map<str, u64>, from: aftermath.snapshot.Page) -> Landing {
+    let host = (std.url.parse(shot.origin) ?? return .Unknown).host.clone()
+    let page = from.clone()
+    for _ in 0..10 {
+        if page.status == 200 { return .Page(page.path.clone()) }
+        if page.status == 0 || page.status == 429 { return .Unknown }
+        if page.status < 300 || page.status >= 400 { return .Dead("${page.path} answers ${page.status}") }
+        let u = std.url.parse(page.location) ?? return .Dead("redirect without a target")
+        if u.host != host { return .Elsewhere }
+        let path = aftermath.snapshot.path_of(u)
+        // http -> https keeps the path, and the crawl already asked the final scheme.
+        let .Some(at) = index.lookup(path) else { return .Unknown }
+        page = shot.pages[at].clone()
+    }
+    .Dead("redirect loop")
+}
+
+/// A canonical on the site's own origin as a path, so staging and live compare equal.
+priv fn local_canonical(shot: aftermath.snapshot.Snapshot, canonical: str) -> str {
+    let .Ok(u) = try std.url.parse(canonical) else { return canonical.clone() }
+    if aftermath.snapshot.origin_of(u) == shot.origin { aftermath.snapshot.path_of(u) } else { canonical.clone() }
+}
+
+pub fn run(old: aftermath.snapshot.Snapshot, new: aftermath.snapshot.Snapshot) -> Report {
+    let report = Report {}
+    let index: Map<str, u64> = Map.new()
+    for i in 0..new.pages.len() { index.insert(new.pages[i].path.clone(), i) }
+    let known: Set<str> = Set.new()
+
+    if new.robots_blocked && !old.robots_blocked {
+        report.findings.push(Finding { level: .Broken, what: "robots.txt now blocks the whole site", path: "/robots.txt" })
+    }
+
+    for a in old.pages {
+        known.insert(a.path.clone())
+        // Pages that were already broken can't break again.
+        if a.status == 0 || a.status >= 400 { continue }
+        report.compared += 1
+        let from = report.findings.len()
+        let .Some(at) = index.lookup(a.path) else {
+            report.findings.push(Finding { level: .Warning, what: "not checked in the new snapshot", path: a.path.clone() })
+            continue
+        }
+        let b = new.pages[at].clone()
+        page(old, new, index, a, b, mut report)
+        if report.findings.len() == from { report.unchanged += 1 }
+    }
+    for b in new.pages {
+        if known.contains(b.path) { continue }
+        report.added += 1
+        if b.linked && b.status >= 400 && b.status != 429 {
+            report.findings.push(Finding { level: .Warning, what: "new link to a broken page", path: b.path.clone(), after: describe(b) })
+        }
+    }
+    report
+}
+
+priv fn page(old: aftermath.snapshot.Snapshot, new: aftermath.snapshot.Snapshot, index: Map<str, u64>, a: aftermath.snapshot.Page, b: aftermath.snapshot.Page, mut report: Report) {
+    let path = a.path.clone()
+    if b.status == 0 || b.status == 429 {
+        report.findings.push(Finding { level: .Warning, what: "could not be checked", path, before: describe(a), after: describe(b) })
+        return
+    }
+    if b.status >= 400 {
+        let what = if a.status >= 300 { "redirect lost" } else if b.status == 404 || b.status == 410 { "page gone, no redirect" } else if b.status >= 500 { "server error" } else { "page no longer accessible" }
+        report.findings.push(Finding { level: .Broken, what, path, before: describe(a), after: describe(b) })
+        return
+    }
+    if b.status >= 300 {
+        if a.status >= 300 && local_canonical(old, a.location) == local_canonical(new, b.location) { return }
+        match land(new, index, b) {
+            .Dead(why) => report.findings.push(Finding { level: .Broken, what: "redirect leads nowhere", path, before: describe(a), after: why.clone() })
+            .Unknown => report.findings.push(Finding { level: .Warning, what: "redirect target could not be checked", path, before: describe(a), after: describe(b) })
+            .Elsewhere => report.findings.push(Finding { level: .Info, what: "now redirects to another site", path, before: describe(a), after: describe(b) })
+            .Page(to) => {
+                if to == "/" && path != "/" {
+                    report.findings.push(Finding { level: .Warning, what: "redirects to the homepage", path, before: describe(a), after: describe(b) })
+                } else {
+                    report.findings.push(Finding { level: .Info, what: "redirected", path, before: describe(a), after: describe(b) })
+                }
+            }
+        }
+        return
+    }
+    if a.status >= 300 {
+        report.findings.push(Finding { level: .Info, what: "redirect is now a page", path, before: describe(a), after: describe(b) })
+        return
+    }
+    if b.noindex && !a.noindex {
+        report.findings.push(Finding { level: .Broken, what: "now set to noindex", path: path.clone(), before: "indexable", after: "noindex" })
+    }
+    for id in a.trackers {
+        if !b.trackers.contains(id) {
+            report.findings.push(Finding { level: .Broken, what: "tracking missing: $id", path: path.clone(), before: id.clone(), after: std.text.join(b.trackers, ", ") })
+        }
+    }
+    let was = local_canonical(old, a.canonical)
+    let is_now = local_canonical(new, b.canonical)
+    if was != is_now {
+        report.findings.push(Finding { level: .Warning, what: "canonical changed", path: path.clone(), before: was, after: is_now })
+    }
+    text("title", a.title, b.title, path, mut report)
+    text("description", a.description, b.description, path, mut report)
+    text("h1", a.h1, b.h1, path, mut report)
+    if a.words >= 100 && b.words * 2 < a.words {
+        report.findings.push(Finding { level: .Warning, what: "lost more than half of its text", path: path.clone(), before: "${a.words} words", after: "${b.words} words" })
+    }
+    // Without a complete crawl, "nothing links to it" would be a guess.
+    if a.linked && !b.linked && new.complete {
+        report.findings.push(Finding { level: .Warning, what: "no longer linked", path })
+    }
+}
+
+priv fn text(name: str, before: str, after: str, path: str, mut report: Report) {
+    if before == after { return }
+    let what = if after.is_empty() { "$name missing" } else { "$name changed" }
+    report.findings.push(Finding { level: .Warning, what, path: path.clone(), before: before.clone(), after: after.clone() })
+}
+
+pub fn Report.count(r: Report, level: Level) -> u64 {
+    let n: u64 = 0
+    for f in r.findings {
+        if f.level == level { n += 1 }
+    }
+    n
+}

@@ -1,0 +1,9 @@
+namespace aftermath.crawl
+
+test "only pages on the same host are followed" {
+    assert same_site("https://a.at/dir/", "../b?x=1#top", "a.at") is .Some(p) && p == "/b?x=1"
+    assert same_site("https://a.at/", "http://a.at/x", "a.at") is .Some(q) && q == "/x"
+    assert same_site("https://a.at/", "https://b.at/x", "a.at") is .None
+    assert same_site("https://a.at/", "mailto:x@a.at", "a.at") is .None
+    assert same_site("https://a.at/", "/Folder.PDF?v=2", "a.at") is .None
+}
